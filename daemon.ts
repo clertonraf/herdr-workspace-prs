@@ -4,6 +4,9 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { loadWorkspaceLinks, type WorkspaceLinkData, type WorkspaceLinkItem } from "./links.ts";
+import { branchPointingAtHead } from "./detached.ts";
+import { fetchOpenPrsForTicket } from "./ticketprs.ts";
+import { ensureSidebarRowsFile } from "./sidebarrows.ts";
 
 export type { WorkspaceLinkData, WorkspaceLinkItem };
 
@@ -79,6 +82,7 @@ function getRepoRootAndBranch(cwd: string): { root: string; branch: string } | n
     if (res.status !== 0 || !res.stdout) return null;
     const [root, branch] = res.stdout.trim().split("\n");
     if (!root || !branch) return null;
+    if (branch === "HEAD") return { root, branch: branchPointingAtHead(root) ?? branch };
     return { root, branch };
   } catch {
     return null;
@@ -310,6 +314,27 @@ export async function runPollOnce(): Promise<Record<string, WorkspacePrItem[]>> 
       if (rb) workspaceAnchorRoots.add(rb.root);
     }
 
+    const addPr = (gitInfo: GitBranchInfo, branch: string, pr: any) => {
+      const prKey = `${gitInfo.repo}#${pr.number}`;
+      if (seenPrKeys.has(prKey)) return;
+      seenPrKeys.add(prKey);
+      const statusBadge = getStatusBadge(pr);
+      const health = classifyPrHealth(pr);
+      prs.push({
+        repo: gitInfo.repo,
+        repoFull: gitInfo.full,
+        branch,
+        number: pr.number,
+        title: pr.title || "",
+        state: pr.state,
+        isDraft: !!pr.isDraft,
+        statusBadge,
+        health,
+        url: pr.url,
+        displayLine: `${HEALTH_EMOJI[health]} ${gitInfo.repo} #${pr.number} ${statusBadge}`,
+      });
+    };
+
     // Iterate panes individually rather than deduped cwds: multiple ticket panes can
     // share one live cwd (the base repo checkout), and only the per-pane title tells
     // them apart once getGitBranchInfo falls back to worktree matching.
@@ -345,27 +370,18 @@ export async function runPollOnce(): Promise<Record<string, WorkspacePrItem[]>> 
       for (const gitInfo of candidates) {
         const pr = await fetchPrForBranch(gitInfo.full, gitInfo.branch);
         if (!pr) continue;
-        if (pr.state === "MERGED") continue; // done work; not worth a sidebar slot
+        if (pr.state === "MERGED" || pr.state === "CLOSED") continue; // done or abandoned; not worth a sidebar slot
 
-        const prKey = `${gitInfo.repo}#${pr.number}`;
-        if (seenPrKeys.has(prKey)) continue;
-        seenPrKeys.add(prKey);
+        addPr(gitInfo, gitInfo.branch, pr);
+      }
 
-        const statusBadge = getStatusBadge(pr);
-        const health = classifyPrHealth(pr);
-        prs.push({
-          repo: gitInfo.repo,
-          repoFull: gitInfo.full,
-          branch: gitInfo.branch,
-          number: pr.number,
-          title: pr.title || "",
-          state: pr.state,
-          isDraft: !!pr.isDraft,
-          statusBadge,
-          health,
-          url: pr.url,
-          displayLine: `${HEALTH_EMOJI[health]} ${gitInfo.repo} #${pr.number} ${statusBadge}`,
-        });
+      // Worktree names rarely equal the PR branch names, so also list the author's open PRs
+      // whose head branch carries the ticket id, in every repo a worktree matched.
+      if (ticketHint && !direct) {
+        for (const full of new Set(candidates.map((c) => c.full))) {
+          const owner = candidates.find((c) => c.full === full)!;
+          for (const pr of await fetchOpenPrsForTicket(full, ticketHint)) addPr(owner, pr.headRefName, pr);
+        }
       }
     }
 
@@ -462,6 +478,16 @@ export async function runPollOnce(): Promise<Record<string, WorkspacePrItem[]>> 
   return workspacesMap;
 }
 
+const CONFIG_PATH = process.env.HERDR_CONFIG_PATH || `${process.env.HOME}/.config/herdr/config.toml`;
+
+function keepSidebarRows() {
+  ensureSidebarRowsFile(CONFIG_PATH, MAX_PRS_PER_WORKSPACE, log, () => {
+    const bin = fs.existsSync("/opt/homebrew/bin/herdr") ? "/opt/homebrew/bin/herdr" : "herdr";
+    const res = spawnSync(bin, ["server", "reload-config"], { encoding: "utf8" });
+    log(`sidebar rows: reload-config exit ${res.status}`);
+  });
+}
+
 async function main() {
   fs.mkdirSync(STATE_DIR, { recursive: true });
   fs.writeFileSync(PID_FILE, String(process.pid));
@@ -484,6 +510,9 @@ async function main() {
     if (polling) return;
     polling = true;
     try {
+      // The sidebar layout lives in a block that herdr-radar regenerates, which silently drops
+      // the PR rows; without rows the tokens published below are never drawn. Cheap and idempotent.
+      keepSidebarRows();
       await runPollOnce();
     } catch (e: any) {
       log(`Poll error: ${e?.message}`);
